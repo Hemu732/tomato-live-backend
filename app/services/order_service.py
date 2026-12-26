@@ -1,18 +1,135 @@
 
+import math
+from decimal import Decimal
+
 from app.models.order import Order, OrderItem
 from app.models.delivery_partner import DeliveryPartner
 from app.models.delivery_location import DeliveryLocation
 
 
-def create_order_service(db, order):
+AVERAGE_DELIVERY_SPEED_KMH = 25
+ETA_BUFFER_MINUTES = 5
+
+
+def calculate_distance_km(lat1, lon1, lat2, lon2):
+    earth_radius_km = 6371
+
+    lat1 = math.radians(float(lat1))
+    lon1 = math.radians(float(lon1))
+    lat2 = math.radians(float(lat2))
+    lon2 = math.radians(float(lon2))
+
+    latitude_difference = lat2 - lat1
+    longitude_difference = lon2 - lon1
+
+    a = (
+        math.sin(latitude_difference / 2) ** 2
+        + math.cos(lat1)
+        * math.cos(lat2)
+        * math.sin(longitude_difference / 2) ** 2
+    )
+
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+    return earth_radius_km * c
+
+
+def calculate_eta(order, latest_location):
+    if (
+        order.delivery_latitude is None
+        or order.delivery_longitude is None
+    ):
+        return {
+            "remaining_distance_km": None,
+            "eta_minutes": None,
+            "eta_status": "MISSING_DESTINATION"
+        }
+
+    if latest_location is None:
+        return {
+            "remaining_distance_km": None,
+            "eta_minutes": None,
+            "eta_status": "WAITING_FOR_RIDER_LOCATION"
+        }
+
+    distance = calculate_distance_km(
+        latest_location["latitude"],
+        latest_location["longitude"],
+        order.delivery_latitude,
+        order.delivery_longitude
+    )
+
+    travel_minutes = (
+        distance / AVERAGE_DELIVERY_SPEED_KMH
+    ) * 60
+
+    eta_minutes = math.ceil(
+        travel_minutes + ETA_BUFFER_MINUTES
+    )
+
+    return {
+        "remaining_distance_km": round(distance, 2),
+        "eta_minutes": eta_minutes,
+        "eta_status": "AVAILABLE"
+    }
+
+
+def order_response(order):
+    return {
+        "id": order.order_id,
+        "order_id": order.order_id,
+        "customer_id": order.customer_id,
+        "restaurant_id": order.restaurant_id,
+        "status": order.status,
+        "total": float(order.total),
+        "payment_status": order.payment_status,
+        "delivery_latitude": order.delivery_latitude,
+        "delivery_longitude": order.delivery_longitude,
+        "items": [
+            {
+                "item_name": item.item_name,
+                "quantity": item.quantity,
+                "unit_price": float(item.unit_price)
+            }
+            for item in order.items
+        ],
+        "total_items": sum(
+            item.quantity for item in order.items
+        )
+    }
+
+
+def create_order_service(db, order, idempotency_key=None):
+    if idempotency_key:
+        existing_order = db.query(Order).filter(
+            Order.idempotency_key == idempotency_key
+        ).first()
+
+        if existing_order:
+            return order_response(existing_order)
+
+    total = sum(
+        (
+            Decimal(str(item.unit_price)) * item.quantity
+            for item in order.items
+        ),
+        Decimal("0.00")
+    )
+
     db_order = Order(
         customer_id=order.customer_id,
         restaurant_id=order.restaurant_id,
         status="PLACED",
+        total=total,
+        idempotency_key=idempotency_key,
+        payment_status="PENDING",
+        delivery_latitude=order.delivery_latitude,
+        delivery_longitude=order.delivery_longitude,
         items=[
             OrderItem(
                 item_name=item.item_name,
-                quantity=item.quantity
+                quantity=item.quantity,
+                unit_price=item.unit_price
             )
             for item in order.items
         ]
@@ -26,50 +143,12 @@ def create_order_service(db, order):
         db.rollback()
         raise
 
-    total_items = sum(
-        item.quantity for item in db_order.items
-    )
-
-    return {
-        "order_id": db_order.order_id,
-        "customer_id": db_order.customer_id,
-        "restaurant_id": db_order.restaurant_id,
-        "items": [
-            {
-                "item_name": item.item_name,
-                "quantity": item.quantity
-            }
-            for item in db_order.items
-        ],
-        "total_items": total_items,
-        "status": db_order.status
-    }
+    return order_response(db_order)
 
 
 def get_all_orders_service(db):
     orders = db.query(Order).all()
-
-    result = []
-
-    for order in orders:
-        result.append({
-            "order_id": order.order_id,
-            "customer_id": order.customer_id,
-            "restaurant_id": order.restaurant_id,
-            "status": order.status,
-            "items": [
-                {
-                    "item_name": item.item_name,
-                    "quantity": item.quantity
-                }
-                for item in order.items
-            ],
-            "total_items": sum(
-                item.quantity for item in order.items
-            )
-        })
-
-    return result
+    return [order_response(order) for order in orders]
 
 
 def get_order_by_id_service(db, order_id):
@@ -80,37 +159,22 @@ def get_order_by_id_service(db, order_id):
     if not order:
         return None
 
-    return {
-        "order_id": order.order_id,
-        "customer_id": order.customer_id,
-        "restaurant_id": order.restaurant_id,
-        "status": order.status,
-        "items": [
-            {
-                "item_name": item.item_name,
-                "quantity": item.quantity
-            }
-            for item in order.items
-        ],
-        "total_items": sum(
-            item.quantity for item in order.items
-        )
-    }
+    return order_response(order)
 
 
 def update_order_status_service(db, order_id, new_status):
     order = db.query(Order).filter(
         Order.order_id == order_id
-    ).first()
+    ).with_for_update().first()
 
     if not order:
         return None
 
     allowed_transitions = {
         "PLACED": ["ACCEPTED", "CANCELLED"],
-        "ACCEPTED": ["PREPARING", "CANCELLED"],
-        "PREPARING": ["OUT_FOR_DELIVERY", "CANCELLED"],
-        "OUT_FOR_DELIVERY": ["DELIVERED"],
+        "ACCEPTED": ["READY", "CANCELLED"],
+        "READY": ["PICKED_UP", "CANCELLED"],
+        "PICKED_UP": ["DELIVERED"],
         "DELIVERED": [],
         "CANCELLED": []
     }
@@ -119,7 +183,15 @@ def update_order_status_service(db, order_id, new_status):
 
     if new_status not in allowed_transitions.get(current_status, []):
         return {
-            "error": f"Invalid status transition from {current_status} to {new_status}"
+            "error": (
+                f"Invalid status transition from "
+                f"{current_status} to {new_status}"
+            )
+        }
+
+    if new_status == "ACCEPTED" and order.payment_status != "SUCCEEDED":
+        return {
+            "error": "Payment must be successful before order acceptance"
         }
 
     try:
@@ -130,12 +202,7 @@ def update_order_status_service(db, order_id, new_status):
         db.rollback()
         raise
 
-    return {
-        "order_id": order.order_id,
-        "customer_id": order.customer_id,
-        "restaurant_id": order.restaurant_id,
-        "status": order.status
-    }
+    return order_response(order)
 
 
 def get_complete_order_tracking_service(db, order_id):
@@ -176,24 +243,9 @@ def get_complete_order_tracking_service(db, order_id):
                 "recorded_at": location.recorded_at
             }
 
-    return {
-        "order_id": order.order_id,
-        "customer_id": order.customer_id,
-        "restaurant_id": order.restaurant_id,
-        "status": order.status,
-        "items": [
-            {
-                "item_name": item.item_name,
-                "quantity": item.quantity
-            }
-            for item in order.items
-        ],
-        "total_items": sum(
-            item.quantity for item in order.items
-        ),
-        "delivery_partner": partner_details,
-        "latest_delivery_location": latest_location
-    }
+    result = order_response(order)
+    result["delivery_partner"] = partner_details
+    result["latest_delivery_location"] = latest_location
+    result.update(calculate_eta(order, latest_location))
 
-
-
+    return result

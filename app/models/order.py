@@ -1,7 +1,7 @@
 
 import uuid
 
-from sqlalchemy import Column, String, Integer, ForeignKey
+from sqlalchemy import Column, String, Integer, ForeignKey, Numeric, Float
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -25,7 +25,20 @@ class Order(Base):
         nullable=True
     )
 
+    delivery_latitude = Column(Float, nullable=True)
+    delivery_longitude = Column(Float, nullable=True)
+
     status = Column(String, default="PLACED", nullable=False)
+
+    total = Column(Numeric(10, 2), nullable=False, default=0)
+
+    idempotency_key = Column(String, unique=True, nullable=True)
+
+    payment_status = Column(
+        String,
+        nullable=False,
+        default="PENDING"
+    )
 
     items = relationship(
         "OrderItem",
@@ -47,6 +60,12 @@ class OrderItem(Base):
 
     item_name = Column(String, nullable=False)
     quantity = Column(Integer, nullable=False)
+
+    unit_price = Column(
+        Numeric(10, 2),
+        nullable=False,
+        default=0
+    )
 
     order = relationship(
         "Order",
